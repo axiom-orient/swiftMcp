@@ -23,7 +23,817 @@ private final class StdioTestPipe: @unchecked Sendable {
   }
 }
 
+private final class StdioLifecycleCapture: @unchecked Sendable {
+  private let lock = NSLock()
+  private var events: [MCPStdioClientTerminalEvent] = []
+  private var diagnostics: [String] = []
+  private var progress: [Double] = []
+  private weak var transport: MCPStdioClientTransport?
+
+  @discardableResult func record(_ event: MCPStdioClientTerminalEvent) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    events.append(event)
+    return events.count
+  }
+
+  func recordDiagnostic(_ line: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    diagnostics.append(line)
+  }
+
+  func snapshot() -> [MCPStdioClientTerminalEvent] {
+    lock.lock()
+    defer { lock.unlock() }
+    return events
+  }
+
+  func diagnosticSnapshot() -> [String] {
+    lock.lock()
+    defer { lock.unlock() }
+    return diagnostics
+  }
+
+  func recordProgress(_ value: Double) {
+    lock.lock()
+    defer { lock.unlock() }
+    progress.append(value)
+  }
+
+  func progressSnapshot() -> [Double] {
+    lock.lock()
+    defer { lock.unlock() }
+    return progress
+  }
+
+  func observe(_ transport: MCPStdioClientTransport) {
+    lock.lock()
+    defer { lock.unlock() }
+    self.transport = transport
+  }
+
+  func observedTransport() -> MCPStdioClientTransport? {
+    lock.lock()
+    defer { lock.unlock() }
+    return transport
+  }
+}
+
 final class MCPStdioSourceLineBehaviorTests: XCTestCase {
+  private func lifecycleRoot() throws -> URL {
+    let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let directory = repository.appendingPathComponent("tmp", isDirectory: true)
+      .appendingPathComponent("MCPStdioLifecycle-" + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    return directory
+  }
+
+  private func withLifecycleTransport(
+    _ configuration: MCPStdioClientConfiguration,
+    operation: (MCPStdioClientTransport) async throws -> Void
+  ) async throws {
+    let transport = MCPStdioClientTransport(configuration: configuration)
+    do {
+      try await operation(transport)
+    } catch {
+      await transport.shutdown()
+      throw error
+    }
+    await transport.shutdown()
+  }
+
+  private func expectClosed(_ transport: MCPStdioClientTransport, id: Int64 = 2) async throws {
+    do {
+      _ = try await transport.open(try request(id: id))
+      XCTFail("a terminal single-launch lease must not start another child")
+    } catch {
+      XCTAssertEqual(error as? MCPStdioError, .processNotRunning)
+    }
+  }
+
+  func testSingleLaunchIdleExitNotifiesWithoutAnotherOpenAndNeverRespawns() async throws {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let pidFile = root.appendingPathComponent("child.pids")
+    let capture = StdioLifecycleCapture()
+    let terminal = expectation(description: "idle child exit was observed without another request")
+    let script = #"""
+      printf '%s\n' "$$" >> "$1"
+      IFS= read -r _
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","ok":true}}'
+      exit 23
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      arguments: ["-c", script, "stdio-lifecycle", pidFile.path],
+      restartPolicy: .singleLaunch,
+      terminalHandler: { if capture.record($0) == 1 { terminal.fulfill() } })
+    try await withLifecycleTransport(configuration) { transport in
+      let exchange = try await transport.open(try request(id: 1))
+      let frames = try await collectMCPStdioTestFrames(from: exchange.frames)
+      XCTAssertEqual(frames.count, 1)
+      await fulfillment(of: [terminal], timeout: 2)
+      let event = try XCTUnwrap(capture.snapshot().first)
+      XCTAssertGreaterThan(event.generation, 0)
+      switch event.reason {
+      case .processExited(let status): XCTAssertEqual(status, 23)
+      case .outputClosed: break  // EOF may win the terminal observation race.
+      default: XCTFail("unexpected idle terminal reason: \(event.reason)")
+      }
+      try await expectClosed(transport)
+      await transport.shutdown()
+      await transport.shutdown()
+      XCTAssertEqual(capture.snapshot().count, 1)
+      let starts = try String(contentsOf: pidFile, encoding: .utf8).split(
+        whereSeparator: \.isWhitespace)
+      XCTAssertEqual(starts.count, 1)
+    }
+  }
+
+  func testSingleLaunchFailedRunConsumesAttempt() async throws {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let capture = StdioLifecycleCapture()
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: root.appendingPathComponent("missing-executable"),
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      do {
+        _ = try await transport.open(try request(id: 1))
+        XCTFail("a missing executable cannot launch")
+      } catch {
+        guard let stdioError = error as? MCPStdioError, case .io = stdioError else {
+          return XCTFail("unexpected launch error: \(error)")
+        }
+      }
+      XCTAssertEqual(capture.snapshot().map(\.reason), [.launchFailed])
+      XCTAssertEqual(capture.snapshot().first?.generation, 1)
+      try await expectClosed(transport)
+    }
+    XCTAssertEqual(capture.snapshot().count, 1)
+  }
+
+  func testSingleLaunchOutputEOFWhileChildAliveIsTerminal() async throws {
+    let capture = StdioLifecycleCapture()
+    let terminal = expectation(description: "stdout closure retired a live child")
+    let script = #"""
+      IFS= read -r _
+      exec 1>&-
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+      restartPolicy: .singleLaunch,
+      terminalHandler: { if capture.record($0) == 1 { terminal.fulfill() } })
+    try await withLifecycleTransport(configuration) { transport in
+      let exchange = try await transport.open(try request(id: 1))
+      do {
+        _ = try await collectMCPStdioTestFrames(from: exchange.frames)
+        XCTFail("an incomplete request must fail on stdout EOF")
+      } catch {
+        XCTAssertTrue(error is MCPStdioError)
+      }
+      await fulfillment(of: [terminal], timeout: 2)
+      XCTAssertEqual(capture.snapshot().map(\.reason), [.outputClosed])
+      try await expectClosed(transport)
+    }
+    XCTAssertEqual(capture.snapshot().count, 1)
+  }
+
+  func testSingleLaunchProtocolFailureIsTerminalAndNotifiesOnce() async throws {
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      IFS= read -r _
+      printf '%s\n' '{"jsonrpc":"2.0","id":999,"result":{"resultType":"complete"}}'
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      let exchange = try await transport.open(try request(id: 1))
+      do {
+        _ = try await collectMCPStdioTestFrames(from: exchange.frames)
+        XCTFail("an unknown response ID must fail the pending request")
+      } catch {
+        XCTAssertTrue(error is MCPStdioError)
+      }
+      XCTAssertEqual(capture.snapshot().map(\.reason), [.protocolFailure])
+      try await expectClosed(transport)
+    }
+    XCTAssertEqual(capture.snapshot().count, 1)
+  }
+
+  func testSingleLaunchExitDoesNotDropFinalResponse() async throws {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let capture = StdioLifecycleCapture()
+    let terminal = expectation(description: "the exiting child was observed")
+    let payload = String(repeating: "x", count: 64 * 1_024) + " e\u{301} 원문"
+    let response = String(
+      decoding: try JSONSerialization.data(withJSONObject: [
+        "jsonrpc": "2.0", "id": 1, "result": ["resultType": "complete", "payload": payload],
+      ]), as: UTF8.self)
+    let responseFile = root.appendingPathComponent("final-response.json")
+    let originalResponse = Data((response + "\n").utf8)
+    try originalResponse.write(to: responseFile)
+    let script = #"""
+      IFS= read -r _
+      /bin/cat "$1"
+      exit 0
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      arguments: ["-c", script, "stdio-final-response", responseFile.path],
+      restartPolicy: .singleLaunch,
+      terminalHandler: { if capture.record($0) == 1 { terminal.fulfill() } })
+    try await withLifecycleTransport(configuration) { transport in
+      let exchange = try await transport.open(try request(id: 1))
+      let frames = try await collectMCPStdioTestFrames(from: exchange.frames)
+      guard frames.count == 1, case .result(let result) = frames[0] else {
+        return XCTFail("process termination must not discard its final stdout response")
+      }
+      let received = try XCTUnwrap(result.value["payload"]?.stringValue)
+      XCTAssertEqual(Data(received.utf8), Data(payload.utf8))
+      XCTAssertEqual(try Data(contentsOf: responseFile), originalResponse)
+      await fulfillment(of: [terminal], timeout: 2)
+      XCTAssertEqual(capture.snapshot().count, 1)
+      try await expectClosed(transport)
+    }
+  }
+
+  func testSingleLaunchNormalExchangeCancellationKeepsChildAndDoesNotNotify() async throws {
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      IFS= read -r _
+      IFS= read -r cancellation
+      case "$cancellation" in
+        *'"method":"notifications/cancelled"'*) ;;
+        *) exit 12 ;;
+      esac
+      IFS= read -r _
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","ok":true}}'
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      let first = try await transport.open(try request(id: 1))
+      try await first.cancel(reason: "one request only")
+      do {
+        _ = try await collectMCPStdioTestFrames(from: first.frames)
+        XCTFail("cancelled request must finish locally")
+      } catch {
+        XCTAssertTrue(error is CancellationError)
+      }
+      let second = try await transport.open(try request(id: 2))
+      let frames = try await collectMCPStdioTestFrames(from: second.frames)
+      XCTAssertEqual(frames.count, 1)
+      XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+  }
+
+  func testSingleLaunchShutdownBeforeOpenIsIdempotentAndCannotLaunch() async throws {
+    let capture = StdioLifecycleCapture()
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      await transport.shutdown()
+      await transport.shutdown()
+      try await expectClosed(transport, id: 1)
+      XCTAssertEqual(capture.snapshot().map(\.generation), [0])
+      XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+    }
+    XCTAssertEqual(capture.snapshot().count, 1)
+  }
+
+  func testSingleLaunchCancellationBeforeOpenDoesNotConsumeLaunchAttempt() async throws {
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      IFS= read -r _
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","ok":true}}'
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      let firstRequest = try request(id: 1)
+      let cancelled = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return try await transport.open(firstRequest)
+      }
+      do {
+        _ = try await cancelled.value
+        XCTFail("prelaunch cancellation must stop admission")
+      } catch {
+        XCTAssertTrue(error is CancellationError)
+      }
+      XCTAssertTrue(capture.snapshot().isEmpty)
+      let second = try await transport.open(try request(id: 2))
+      let frames = try await collectMCPStdioTestFrames(from: second.frames)
+      XCTAssertEqual(frames.count, 1)
+      XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+  }
+
+  func testSingleLaunchCancelledPartialWriteIsTerminal() async throws {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let pidFile = root.appendingPathComponent("child.pid")
+    let fifo = root.appendingPathComponent("blocked.fifo")
+    XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      printf '%s\n' "$$" > "$1"
+      IFS= read -r _ < "$2"
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      arguments: ["-c", script, "stdio-blocked-write", pidFile.path, fifo.path],
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      let largeRequest = try oversizedRequest(id: 1)
+      let openTask = Task { try await transport.open(largeRequest) }
+      guard await childPIDs(at: pidFile, count: 1) != nil else {
+        openTask.cancel()
+        _ = await openTask.result
+        return XCTFail("the blocked child did not start")
+      }
+      openTask.cancel()
+      do {
+        _ = try await openTask.value
+        XCTFail("a cancelled partial write must fail")
+      } catch {
+        XCTAssertTrue(error is CancellationError)
+      }
+      XCTAssertEqual(capture.snapshot().map(\.reason), [.cancelledWrite])
+      try await expectClosed(transport)
+    }
+    XCTAssertEqual(capture.snapshot().count, 1)
+  }
+
+  func testDiscardStderrNeverDecodesOrReportsUntrustedBytes() async throws {
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      printf 'synthetic-secret-marker\n' >&2
+      printf '\377\376' >&2
+      /bin/dd if=/dev/zero bs=4096 count=512 >&2 2>/dev/null
+      IFS= read -r _
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","ok":true}}'
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+      limits: MCPStdioLimits(maximumFrameBytes: 1_024, readChunkBytes: 64),
+      diagnosticHandler: { capture.recordDiagnostic($0) }, restartPolicy: .singleLaunch,
+      terminalHandler: { capture.record($0) }, stderrPolicy: .discard)
+    try await withLifecycleTransport(configuration) { transport in
+      let exchange = try await transport.open(try request(id: 1))
+      let frames = try await collectMCPStdioTestFrames(from: exchange.frames)
+      XCTAssertEqual(frames.count, 1)
+      XCTAssertTrue(capture.diagnosticSnapshot().isEmpty)
+      XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+    XCTAssertTrue(capture.diagnosticSnapshot().isEmpty)
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+  }
+
+  func testTerminalHandlerMayScheduleShutdownWithoutDeadlock() async throws {
+    let capture = StdioLifecycleCapture()
+    let closed = expectation(description: "terminal observer asynchronously drained shutdown")
+    let script = #"""
+      IFS= read -r _
+      exec 1>&-
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+      restartPolicy: .singleLaunch,
+      terminalHandler: { event in
+        if capture.record(event) == 1, let transport = capture.observedTransport() {
+          Task {
+            await transport.shutdown()
+            closed.fulfill()
+          }
+        }
+      })
+    try await withLifecycleTransport(configuration) { transport in
+      capture.observe(transport)
+      let exchange = try await transport.open(try request(id: 1))
+      do {
+        _ = try await collectMCPStdioTestFrames(from: exchange.frames)
+        XCTFail("stdout closure must fail the pending request")
+      } catch {
+        XCTAssertTrue(error is MCPStdioError)
+      }
+      await fulfillment(of: [closed], timeout: 2)
+      XCTAssertEqual(capture.snapshot().count, 1)
+    }
+  }
+
+  func testLifecycleOptionsPreserveTheirExistingDefaults() throws {
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"))
+    XCTAssertEqual(configuration.restartPolicy, .allowRestart)
+    XCTAssertEqual(configuration.stderrPolicy, .diagnostics)
+    XCTAssertNil(configuration.terminalHandler)
+  }
+
+  func testDefaultRestartTerminalEventsKeepTheirExactGeneration() async throws {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let marker = root.appendingPathComponent("first-launch")
+    let pids = root.appendingPathComponent("children.pids")
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      printf '%s\n' "$$" >> "$2"
+      IFS= read -r _
+      if [ ! -f "$1" ]; then
+        : > "$1"
+        printf '%s\n' '{"jsonrpc":"2.0","id":999,"result":{"resultType":"complete"}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete"}}'
+      fi
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      arguments: ["-c", script, "stdio-default-restart", marker.path, pids.path],
+      terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      let first = try await transport.open(try request(id: 1))
+      do {
+        _ = try await collectMCPStdioTestFrames(from: first.frames)
+        XCTFail("the first malformed routing response must fail")
+      } catch {
+        XCTAssertTrue(error is MCPStdioError)
+      }
+      XCTAssertEqual(capture.snapshot().map(\.reason), [.protocolFailure])
+      let second = try await transport.open(try request(id: 2))
+      let frames = try await collectMCPStdioTestFrames(from: second.frames)
+      guard frames.count == 1, case .result(let result) = frames[0] else {
+        return XCTFail("default policy must still launch and serve the second generation")
+      }
+      XCTAssertEqual(result.id, MCPRequestID(2))
+      XCTAssertEqual(capture.snapshot().count, 1)
+      await transport.shutdown()
+      let events = capture.snapshot()
+      XCTAssertEqual(events.count, 2)
+      XCTAssertEqual(events.last?.reason, .shutdown)
+      if events.count == 2 { XCTAssertGreaterThan(events[1].generation, events[0].generation) }
+      XCTAssertEqual(
+        try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).count, 2
+      )
+    }
+    XCTAssertEqual(capture.snapshot().count, 2)
+  }
+
+  func testRetiredExchangeCancellationCannotCancelReusedIDInNewGeneration() async throws {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let fifo = root.appendingPathComponent("response.fifo")
+    let pidFile = root.appendingPathComponent("children.pids")
+    XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+    let responseGate = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+    guard responseGate >= 0 else { return XCTFail("could not open the synthetic response gate") }
+    defer { _ = close(responseGate) }
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      printf '%s\n' "$$" >> "$2"
+      IFS= read -r _
+      IFS= read -r _ < "$1"
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","current":true}}'
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      arguments: ["-c", script, "stdio-generation-cancel", fifo.path, pidFile.path],
+      terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      let retired = try await transport.open(try request(id: 1))
+      guard await childPIDs(at: pidFile, count: 1) != nil else {
+        return XCTFail("the first child must enter its fixture before shutdown")
+      }
+      await transport.shutdown()
+      let current = try await transport.open(try request(id: 1))
+      guard await childPIDs(at: pidFile, count: 2) != nil else {
+        return XCTFail("default policy must start the second child")
+      }
+      try await retired.cancel(reason: "retired exchange only")
+      let acknowledgement = Data("continue\n".utf8)
+      let written = acknowledgement.withUnsafeBytes { bytes in
+        write(responseGate, bytes.baseAddress, bytes.count)
+      }
+      XCTAssertEqual(written, acknowledgement.count)
+      let frames = try await collectMCPStdioTestFrames(from: current.frames)
+      guard frames.count == 1, case .result(let result) = frames[0] else {
+        return XCTFail("an old cancellation must not retire the current reused request ID")
+      }
+      XCTAssertEqual(result.value["current"], .bool(true))
+      XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+    }
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown, .shutdown])
+  }
+
+  func testDefaultRawLineBufferOverflowIsExplicitWithSmallFrames() async throws {
+    try await assertRawLineOverflow(capacity: 256)
+  }
+
+  func testSmallRawLineBuffersFailExactlyAtTheirDeclaredCapacity() async throws {
+    for capacity in [1, 4] { try await assertRawLineOverflow(capacity: capacity) }
+  }
+
+  private func assertRawLineOverflow(capacity: Int) async throws {
+    let pipe = Pipe()
+    defer { try? pipe.fileHandleForReading.close() }
+    // The stream starts reading synchronously and its consumer remains stopped.
+    // Small frames exercise the count cap without memory pressure.
+    try pipe.fileHandleForWriting.write(
+      contentsOf: Data(String(repeating: "{}\n", count: capacity + 1).utf8))
+    try pipe.fileHandleForWriting.close()
+    let limits = try MCPStdioLimits(maximumBufferedLines: capacity)
+    let lines = MCPStdioIO.lines(from: pipe.fileHandleForReading, limits: limits)
+    var received = 0
+    do {
+      for try await _ in lines { received += 1 }
+      XCTFail("overflow must finish with an explicit error, never silent success")
+    } catch {
+      XCTAssertEqual(error as? MCPStdioError, .io("stdio line stream buffer overflow"))
+    }
+    XCTAssertEqual(received, capacity)
+
+    let healthy = StdioTestPipe()
+    defer { try? healthy.read.close() }
+    try healthy.write.write(contentsOf: Data("healthy\n".utf8))
+    try healthy.write.close()
+    let unaffected = try await Self.collectLines(from: healthy.read, maximumBufferedLines: capacity)
+    XCTAssertEqual(unaffected, [Data("healthy".utf8)])
+  }
+
+  func testCompletedExchangeCancellationCannotCancelReusedIDInSameGeneration() async throws {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let fifo = root.appendingPathComponent("response.fifo")
+    XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+    let responseGate = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+    guard responseGate >= 0 else { return XCTFail("could not open the synthetic response gate") }
+    defer { _ = close(responseGate) }
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      IFS= read -r _
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","first":true}}'
+      IFS= read -r _
+      IFS= read -r _ < "$1"
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","current":true}}'
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      arguments: ["-c", script, "stdio-same-generation-cancel", fifo.path],
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) })
+    try await withLifecycleTransport(configuration) { transport in
+      let completed = try await transport.open(try request(id: 1))
+      let first = try await collectMCPStdioTestFrames(from: completed.frames)
+      guard first.count == 1, case .result(let previous) = first[0] else {
+        return XCTFail("the first exchange must actually complete before ID reuse")
+      }
+      XCTAssertEqual(previous.value["first"], .bool(true))
+      let current = try await transport.open(try request(id: 1))
+      XCTAssertTrue(capture.snapshot().isEmpty)
+      try await completed.cancel(reason: "already completed exchange only")
+      let acknowledgement = Data("continue\n".utf8)
+      let written = acknowledgement.withUnsafeBytes { bytes in
+        write(responseGate, bytes.baseAddress, bytes.count)
+      }
+      XCTAssertEqual(written, acknowledgement.count)
+      let frames = try await collectMCPStdioTestFrames(from: current.frames)
+      guard frames.count == 1, case .result(let result) = frames[0] else {
+        return XCTFail("the old handle must not cancel the live reused ID")
+      }
+      XCTAssertEqual(result.value["current"], .bool(true))
+      XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+  }
+
+  func testDefaultParsedFrameOverflowDoesNotRetryAnAppliedSyntheticEffect() async throws {
+    try await assertParsedFrameOverflow(capacity: 4_096, rawCapacity: 256, batchSize: 16)
+  }
+
+  func testSmallParsedFrameBuffersPreserveAnotherRequestAndNeverRetryAnEffect() async throws {
+    for capacity in [1, 4] {
+      try await assertParsedFrameOverflow(
+        capacity: capacity, rawCapacity: 4, batchSize: min(capacity, 2))
+    }
+  }
+
+  private func assertParsedFrameOverflow(capacity: Int, rawCapacity: Int, batchSize: Int)
+    async throws
+  {
+    let root = try lifecycleRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let effects = root.appendingPathComponent("synthetic-effects.txt")
+    let capture = StdioLifecycleCapture()
+    let script = #"""
+      IFS= read -r initial
+      case "$initial" in
+        *'"method":"tools/call"'*) ;;
+        *) exit 12 ;;
+      esac
+      printf 'applied\n' >> "$1"
+      count=0
+      while [ "$count" -lt "$2" ]; do
+        batch=0
+        while [ "$batch" -lt "$3" ] && [ "$count" -lt "$2" ]; do
+          count=$((count + 1))
+          batch=$((batch + 1))
+          printf '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"bounded-fixture","progress":%s}}\n' "$count"
+        done
+        IFS= read -r _
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete"}}'
+      done
+      IFS= read -r _
+      """#
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: URL(fileURLWithPath: "/bin/sh"),
+      arguments: [
+        "-c", script, "stdio-small-buffer-fixture", effects.path, String(capacity + 1),
+        String(batchSize),
+      ],
+      limits: MCPStdioLimits(
+        maximumFrameBytes: 1_024, readChunkBytes: 512, maximumBufferedLines: rawCapacity),
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) },
+      maximumBufferedFrames: capacity)
+    try await withLifecycleTransport(configuration) { transport in
+      let metadata = try MCPRequestMetadata(
+        clientCapabilities: MCPClientCapabilities(), progressToken: .string("bounded-fixture"))
+      let invocation = try MCPWireRequest(
+        id: MCPRequestID(1), method: "tools/call",
+        params: metadata.inserting(into: ["name": .string("synthetic"), "arguments": .object([:])]))
+      let held = try await transport.open(invocation)
+      // Each response is ordered after its preceding progress batch on the same
+      // stdout stream. These barriers prove capacity+1 frames were routed before
+      // the held consumer starts, without sleeps or overflowing the raw reader.
+      for _ in 0..<((capacity + batchSize) / batchSize) {
+        let checkpoint = try await transport.open(try request(id: 2))
+        let response = try await collectMCPStdioTestFrames(from: checkpoint.frames)
+        XCTAssertEqual(response.count, 1)
+      }
+      var received = 0
+      do {
+        for try await _ in held.frames { received += 1 }
+        XCTFail("parsed frame overflow must be an explicit request failure")
+      } catch {
+        XCTAssertEqual(error as? MCPStdioError, .io("request frame buffer overflow"))
+      }
+      XCTAssertEqual(received, capacity)
+      XCTAssertEqual(try String(contentsOf: effects, encoding: .utf8), "applied\n")
+      // Per-exchange overflow does not terminate the otherwise live channel.
+      XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+    XCTAssertEqual(try String(contentsOf: effects, encoding: .utf8), "applied\n")
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+  }
+
+  func testBufferOptionsKeepDefaultsAndRejectValuesOutsideTheExistingEnvelope() throws {
+    XCTAssertEqual(MCPStdioLimits.default.maximumBufferedLines, 256)
+    XCTAssertEqual(try MCPStdioLimits().maximumBufferedLines, 256)
+    let executable = URL(fileURLWithPath: "/bin/sh")
+    XCTAssertEqual(
+      try MCPStdioClientConfiguration(executableURL: executable).maximumBufferedFrames, 4_096)
+    for count in [0, -1, 257, Int.max] {
+      XCTAssertThrowsError(try MCPStdioLimits(maximumBufferedLines: count)) { error in
+        XCTAssertEqual(
+          error as? MCPJSONError,
+          .invalidField(field: "maximumBufferedLines", reason: "must be between 1 and 256"))
+      }
+    }
+    for count in [0, -1, 4_097, Int.max] {
+      XCTAssertThrowsError(
+        try MCPStdioClientConfiguration(executableURL: executable, maximumBufferedFrames: count)
+      ) { error in
+        XCTAssertEqual(
+          error as? MCPJSONError,
+          .invalidField(field: "maximumBufferedFrames", reason: "must be between 1 and 4096"))
+      }
+    }
+    XCTAssertEqual(try MCPStdioLimits(maximumBufferedLines: 1).maximumBufferedLines, 1)
+    XCTAssertEqual(
+      try MCPStdioClientConfiguration(executableURL: executable, maximumBufferedFrames: 1)
+        .maximumBufferedFrames, 1)
+  }
+
+  func testSmallRawBufferKeepsFragmentedMaximumFramesAndReportsTruncatedEOF() async throws {
+    let complete = StdioTestPipe()
+    defer { try? complete.read.close() }
+    try complete.write.write(contentsOf: Data("abc\r\nx\n".utf8))
+    try complete.write.close()
+    let limits = try MCPStdioLimits(
+      maximumFrameBytes: 3, readChunkBytes: 2, maximumBufferedLines: 4)
+    var values: [Data] = []
+    for try await line in MCPStdioIO.lines(from: complete.read, limits: limits) {
+      values.append(line)
+    }
+    XCTAssertEqual(values, [Data("abc".utf8), Data("x".utf8)])
+
+    let truncated = StdioTestPipe()
+    defer { try? truncated.read.close() }
+    try truncated.write.write(contentsOf: Data("abc".utf8))
+    try truncated.write.close()
+    do {
+      for try await _ in MCPStdioIO.lines(from: truncated.read, limits: limits) {
+        XCTFail("an incomplete line must not be delivered")
+      }
+      XCTFail("truncated EOF must fail even with a small queue")
+    } catch {
+      XCTAssertEqual(error as? MCPStdioError, .truncatedFrame)
+    }
+  }
+
+  func testFourFrameProfileKeepsRealCatalogLargeResultAndShortProgressBurst() async throws {
+    let executable = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+      .appendingPathComponent("mcp-conformance-server")
+    guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+      return XCTFail("the package's synthetic conformance server product is required")
+    }
+    let capture = StdioLifecycleCapture()
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: executable,
+      limits: MCPStdioLimits(
+        maximumFrameBytes: 2 * 1_024 * 1_024, readChunkBytes: 4_096,
+        jsonLimits: MCPJSONLimits(
+          maximumDocumentBytes: 2 * 1_024 * 1_024, maximumDepth: 32,
+          maximumStringBytes: 1_024 * 1_024, maximumContainerElements: 4_096),
+        maximumBufferedLines: 4),
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) },
+      stderrPolicy: .discard, maximumBufferedFrames: 4)
+    try await withLifecycleTransport(configuration) { transport in
+      let client = try MCPClient(
+        transport: transport,
+        configuration: MCPClientConfiguration(
+          implementation: MCPImplementation(name: "bounded-conformance-client", version: "1.0.0"),
+          capabilities: MCPClientCapabilities(), maximumFramesPerRequest: 4))
+      let discovery = try await client.discover()
+      XCTAssertEqual(discovery.supportedVersions, [MCPProtocolVersion.current.rawValue])
+      let catalog = try await client.listTools()
+      XCTAssertTrue(catalog.tools.contains { $0.name == "echo" })
+      let original = String(repeating: "x", count: 512 * 1_024) + " 원문 e\u{301}\r\n"
+      let result = try await client.callTool(
+        MCPCallToolParams(name: "echo", arguments: ["text": .string(original)]),
+        progress: { update in
+          if let value = update.progress.doubleValue { capture.recordProgress(value) }
+        })
+      XCTAssertFalse(result.isError)
+      guard case .object(let object)? = result.structuredContent,
+        let received = object["text"]?.stringValue
+      else { return XCTFail("the real fixture's large echo result is missing") }
+      XCTAssertEqual(Data(received.utf8), Data(original.utf8))
+      XCTAssertGreaterThan(try result.json.encoded().count, 1_024 * 1_024)
+      XCTAssertEqual(capture.progressSnapshot(), [0.5, 1])
+      XCTAssertTrue(capture.snapshot().isEmpty)
+      let after = try await client.listTools()
+      XCTAssertEqual(after.tools.map(\.name), catalog.tools.map(\.name))
+    }
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+  }
+
+  func testSmallBufferFailureLeavesAnIndependentClientConnected() async throws {
+    let executable = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+      .appendingPathComponent("mcp-conformance-server")
+    guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+      return XCTFail("the package's synthetic conformance server product is required")
+    }
+    let capture = StdioLifecycleCapture()
+    let configuration = try MCPStdioClientConfiguration(
+      executableURL: executable, limits: MCPStdioLimits(maximumBufferedLines: 4),
+      restartPolicy: .singleLaunch, terminalHandler: { capture.record($0) },
+      stderrPolicy: .discard, maximumBufferedFrames: 4)
+    try await withLifecycleTransport(configuration) { transport in
+      let client = try MCPClient(
+        transport: transport,
+        configuration: MCPClientConfiguration(
+          implementation: MCPImplementation(name: "independent-bounded-client", version: "1.0.0"),
+          capabilities: MCPClientCapabilities()))
+      _ = try await client.discover()
+      let before = try await client.listTools()
+      try await assertParsedFrameOverflow(capacity: 1, rawCapacity: 4, batchSize: 1)
+      let after = try await client.listTools()
+      XCTAssertEqual(after.tools.map(\.name), before.tools.map(\.name))
+      // singleLaunch plus the empty event list proves B continued on its original
+      // child while A failed and was explicitly drained; no reconnect hides it.
+      XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+    XCTAssertEqual(capture.snapshot().map(\.reason), [.shutdown])
+  }
+
   private func request(id: Int64) throws -> MCPWireRequest {
     let metadata = try MCPRequestMetadata(
       clientCapabilities: MCPClientCapabilities(),
@@ -69,11 +879,14 @@ final class MCPStdioSourceLineBehaviorTests: XCTestCase {
     return kill(pid, 0) != 0
   }
 
-  private static func collectLines(from handle: FileHandle) async throws -> [Data] {
+  private static func collectLines(
+    from handle: FileHandle, maximumBufferedLines: Int = 256
+  ) async throws -> [Data] {
     var values: [Data] = []
     for try await line in MCPStdioIO.lines(
       from: handle,
-      limits: try MCPStdioLimits(maximumFrameBytes: 64, readChunkBytes: 8)
+      limits: try MCPStdioLimits(
+        maximumFrameBytes: 64, readChunkBytes: 8, maximumBufferedLines: maximumBufferedLines)
     ) {
       values.append(line)
     }
