@@ -13,6 +13,37 @@ public typealias MCPStdioLimits = MCPStdioShared.MCPStdioLimits
 
 public typealias MCPStdioDiagnosticHandler = @Sendable (String) async -> Void
 
+public enum MCPStdioClientRestartPolicy: Sendable, Hashable {
+  case allowRestart
+  case singleLaunch
+}
+
+public enum MCPStdioClientStderrPolicy: Sendable, Hashable {
+  case diagnostics
+  case discard
+}
+
+/// The first terminal observation of one launch attempt, not proof that cleanup
+/// finished or that an application effect was rolled back. Generations are opaque.
+public struct MCPStdioClientTerminalEvent: Sendable, Hashable {
+  public enum Reason: Sendable, Hashable {
+    case launchFailed
+    case processExited(status: Int32)
+    case outputClosed
+    case protocolFailure
+    case transportFailure
+    case cancelledWrite
+    case shutdown
+  }
+
+  public let generation: UInt64
+  public let reason: Reason
+}
+
+/// Runs synchronously on the transport actor. The caller must return promptly;
+/// schedule asynchronous cleanup instead of blocking or waiting for shutdown.
+public typealias MCPStdioClientTerminalHandler = @Sendable (MCPStdioClientTerminalEvent) -> Void
+
 public struct MCPStdioClientConfiguration: Sendable {
   public let executableURL: URL
   public let arguments: [String]
@@ -23,6 +54,11 @@ public struct MCPStdioClientConfiguration: Sendable {
   /// Whether the transport installs the process-wide `SIGPIPE` guard described by
   /// `MCPStdioSignalHandling.ignoreSIGPIPE()`. Disable it only when the host manages signals.
   public let ignoresSIGPIPE: Bool
+  public let restartPolicy: MCPStdioClientRestartPolicy
+  public let terminalHandler: MCPStdioClientTerminalHandler?
+  public let stderrPolicy: MCPStdioClientStderrPolicy
+  /// Pending decoded frames per exchange, not a process RSS or total byte limit.
+  public let maximumBufferedFrames: Int
 
   public init(
     executableURL: URL,
@@ -31,13 +67,21 @@ public struct MCPStdioClientConfiguration: Sendable {
     currentDirectoryURL: URL? = nil,
     limits: MCPStdioLimits = .default,
     diagnosticHandler: MCPStdioDiagnosticHandler? = nil,
-    ignoresSIGPIPE: Bool = true
+    ignoresSIGPIPE: Bool = true,
+    restartPolicy: MCPStdioClientRestartPolicy = .allowRestart,
+    terminalHandler: MCPStdioClientTerminalHandler? = nil,
+    stderrPolicy: MCPStdioClientStderrPolicy = .diagnostics,
+    maximumBufferedFrames: Int = 4_096
   ) throws {
     guard executableURL.isFileURL, !executableURL.path.isEmpty else {
       throw MCPStdioError.io("executableURL must be a non-empty file URL")
     }
     if let currentDirectoryURL, !currentDirectoryURL.isFileURL {
       throw MCPStdioError.io("currentDirectoryURL must be a file URL")
+    }
+    guard (1...4_096).contains(maximumBufferedFrames) else {
+      throw MCPJSONError.invalidField(
+        field: "maximumBufferedFrames", reason: "must be between 1 and 4096")
     }
     self.executableURL = executableURL
     self.arguments = arguments
@@ -46,6 +90,10 @@ public struct MCPStdioClientConfiguration: Sendable {
     self.limits = limits
     self.diagnosticHandler = diagnosticHandler
     self.ignoresSIGPIPE = ignoresSIGPIPE
+    self.restartPolicy = restartPolicy
+    self.terminalHandler = terminalHandler
+    self.stderrPolicy = stderrPolicy
+    self.maximumBufferedFrames = maximumBufferedFrames
   }
 }
 
@@ -55,9 +103,9 @@ private final class MCPProcessBox: @unchecked Sendable {
   let process: Process
   let stdinPipe: Pipe
   let stdoutPipe: Pipe
-  let stderrPipe: Pipe
+  let stderrPipe: Pipe?
 
-  init(process: Process, stdinPipe: Pipe, stdoutPipe: Pipe, stderrPipe: Pipe) {
+  init(process: Process, stdinPipe: Pipe, stdoutPipe: Pipe, stderrPipe: Pipe?) {
     self.process = process
     self.stdinPipe = stdinPipe
     self.stdoutPipe = stdoutPipe
@@ -67,6 +115,7 @@ private final class MCPProcessBox: @unchecked Sendable {
 
 private actor MCPStdioClientRuntime {
   private struct Pending: Sendable {
+    let exchangeID: UUID
     let method: String
     let progressToken: MCPProgressToken?
     let logLevel: MCPLoggingLevel?
@@ -92,12 +141,17 @@ private actor MCPStdioClientRuntime {
   private var rejectsNewOpensDuringShutdown = false
   private var shutdownWaiters: [CheckedContinuation<Void, Never>] = []
   private var processExitStatus: Int32?
+  private var launchAttempted = false
+  private var singleLaunchTerminated = false
+  private var activeLaunchGeneration: UInt64?
+  private var notifiedGeneration: UInt64?
 
   init(configuration: MCPStdioClientConfiguration) {
     self.configuration = configuration
   }
 
   func open(_ request: MCPWireRequest) async throws -> MCPClientExchange {
+    try requireOpenAllowed()
     while shuttingDown {
       guard !rejectsNewOpensDuringShutdown else { throw MCPStdioError.processNotRunning }
       await withCheckedContinuation { continuation in
@@ -105,13 +159,16 @@ private actor MCPStdioClientRuntime {
       }
     }
     try Task.checkCancellation()
+    try requireOpenAllowed()
     try await ensureRunning()
+    try requireOpenAllowed()
     guard pending[request.id] == nil else {
       throw MCPStdioError.duplicateRequestID(request.id.description)
     }
     guard let writer, let activeProcessBox = processBox else {
       throw MCPStdioError.processNotRunning
     }
+    let activeGeneration = generation
     let metadata = try MCPRequestMetadata.extract(from: request.params)
     if metadata.logLevel != nil,
       pending.values.contains(where: { $0.logLevel != nil })
@@ -120,8 +177,10 @@ private actor MCPStdioClientRuntime {
         "concurrent log-enabled requests are ambiguous on MCP 2026 stdio")
     }
     let pair = AsyncThrowingStream<MCPWireMessage, Error>.makeStream(
-      bufferingPolicy: .bufferingNewest(4_096))
+      bufferingPolicy: .bufferingNewest(configuration.maximumBufferedFrames))
+    let exchangeID = UUID()
     pending[request.id] = Pending(
+      exchangeID: exchangeID,
       method: request.method,
       progressToken: metadata.progressToken,
       logLevel: metadata.logLevel,
@@ -145,21 +204,27 @@ private actor MCPStdioClientRuntime {
       } else {
         reportedError = await normalizedWriteFailure(error, processBox: activeProcessBox)
       }
+      // An old write may finish after explicit shutdown and a default-policy
+      // restart. Its cleanup must not remove a reused ID or retire the new child.
+      guard activeGeneration == generation else { throw reportedError }
       pending.removeValue(forKey: request.id)?.continuation.finish(throwing: reportedError)
       // A failed or cancelled frame may already be partially present on the byte stream. Tear the
       // channel down before it can be reused or accumulate more writes behind the failed frame.
-      await failConnection(reportedError)
+      await failConnection(
+        reportedError,
+        reason: Task.isCancelled ? .cancelledWrite : terminalReason(for: reportedError))
       throw reportedError
     }
     return MCPClientExchange(
       frames: pair.stream,
       cancel: { [runtime = self] reason in
-        try await runtime.cancel(id: request.id, reason: reason)
+        try await runtime.cancel(
+          id: request.id, generation: activeGeneration, exchangeID: exchangeID, reason: reason)
       }
     )
   }
 
-  func shutdown() async {
+  func shutdown(reason: MCPStdioClientTerminalEvent.Reason = .shutdown) async {
     if shuttingDown {
       await withCheckedContinuation { continuation in
         shutdownWaiters.append(continuation)
@@ -168,6 +233,13 @@ private actor MCPStdioClientRuntime {
     }
     shuttingDown = true
     rejectsNewOpensDuringShutdown = true
+    if let activeLaunchGeneration {
+      notifyTerminal(reason, generation: activeLaunchGeneration)
+    } else if configuration.restartPolicy == .singleLaunch, !launchAttempted {
+      // Shutdown before the first open consumes this single-launch lease without
+      // starting a child. Generation zero represents that unstarted lease.
+      notifyTerminal(reason, generation: 0)
+    }
     let shutdownWriter = writer
     let shutdownProcessBox = processBox
     writer = nil
@@ -194,8 +266,17 @@ private actor MCPStdioClientRuntime {
   }
 
   private func ensureRunning() async throws {
+    try requireOpenAllowed()
     if configuration.ignoresSIGPIPE { MCPStdioSignalHandling.ignoreSIGPIPE() }
     if let processBox, processBox.process.isRunning { return }
+    if let processBox {
+      notifyTerminal(
+        .processExited(status: processBox.process.terminationStatus),
+        generation: activeLaunchGeneration ?? generation)
+    }
+    if configuration.restartPolicy == .singleLaunch, launchAttempted {
+      throw MCPStdioError.processNotRunning
+    }
     if processBox != nil {
       // The termination callback can precede delivery of the final stdout bytes. Do not replace
       // the process generation while a pending exchange still depends on that drain.
@@ -209,17 +290,24 @@ private actor MCPStdioClientRuntime {
     let process = Process()
     let stdinPipe = Pipe()
     let stdoutPipe = Pipe()
-    let stderrPipe = Pipe()
+    let stderrPipe = configuration.stderrPolicy == .diagnostics ? Pipe() : nil
     process.executableURL = configuration.executableURL
     process.arguments = configuration.arguments
     process.environment = configuration.environment
     process.currentDirectoryURL = configuration.currentDirectoryURL
     process.standardInput = stdinPipe
     process.standardOutput = stdoutPipe
-    process.standardError = stderrPipe
+    if let stderrPipe {
+      process.standardError = stderrPipe
+    } else {
+      process.standardError = FileHandle.nullDevice
+    }
 
     generation &+= 1
     let currentGeneration = generation
+    activeLaunchGeneration = currentGeneration
+    // Consume the attempt before Process.run, including a failed launch.
+    launchAttempted = true
     process.terminationHandler = { [runtime = self] terminated in
       Task {
         await runtime.processExited(
@@ -231,6 +319,7 @@ private actor MCPStdioClientRuntime {
     do {
       try process.run()
     } catch {
+      notifyTerminal(.launchFailed, generation: currentGeneration)
       throw MCPStdioError.io("failed to launch \(configuration.executableURL.path): \(error)")
     }
 
@@ -258,19 +347,21 @@ private actor MCPStdioClientRuntime {
       }
     }
 
-    let diagnostics = MCPStdioIO.lines(
-      from: stderrPipe.fileHandleForReading,
-      limits: configuration.limits
-    )
-    Task { [handler = configuration.diagnosticHandler] in
-      do {
-        for try await line in diagnostics {
-          guard let handler else { continue }
-          await handler(String(decoding: line, as: UTF8.self))
-        }
-      } catch {
-        if let handler {
-          await handler("stderr read failed: \(error)")
+    if let stderrPipe {
+      let diagnostics = MCPStdioIO.lines(
+        from: stderrPipe.fileHandleForReading,
+        limits: configuration.limits
+      )
+      Task { [handler = configuration.diagnosticHandler] in
+        do {
+          for try await line in diagnostics {
+            guard let handler else { continue }
+            await handler(String(decoding: line, as: UTF8.self))
+          }
+        } catch {
+          if let handler {
+            await handler("stderr read failed: \(error)")
+          }
         }
       }
     }
@@ -282,7 +373,9 @@ private actor MCPStdioClientRuntime {
     do {
       message = try MCPWireMessage.decode(data, limits: configuration.limits.jsonLimits)
     } catch {
-      await failConnection(MCPStdioError.unexpectedMessage("invalid JSON-RPC frame: \(error)"))
+      await failConnection(
+        MCPStdioError.unexpectedMessage("invalid JSON-RPC frame: \(error)"),
+        reason: .protocolFailure)
       throw error
     }
 
@@ -293,7 +386,7 @@ private actor MCPStdioClientRuntime {
       guard let id = response.id else {
         let error = MCPStdioError.unexpectedMessage(
           "id-less JSON-RPC error cannot be routed on a shared stdio channel")
-        await failConnection(error)
+        await failConnection(error, reason: .protocolFailure)
         throw error
       }
       await deliverTerminal(message, id: id)
@@ -324,13 +417,13 @@ private actor MCPStdioClientRuntime {
             throwing: MCPStdioError.io("unknown request stream state"))
         }
       } catch {
-        await failConnection(error)
+        await failConnection(error, reason: .protocolFailure)
         throw error
       }
     case .request(let request):
       let error = MCPStdioError.unexpectedMessage(
         "server-originated request \(request.method) is forbidden")
-      await failConnection(error)
+      await failConnection(error, reason: .protocolFailure)
       throw error
     }
   }
@@ -392,7 +485,8 @@ private actor MCPStdioClientRuntime {
         return
       }
       await failConnection(
-        MCPStdioError.unexpectedMessage("terminal response has unknown id \(id)"))
+        MCPStdioError.unexpectedMessage("terminal response has unknown id \(id)"),
+        reason: .protocolFailure)
       return
     }
     switch entry.continuation.yield(message) {
@@ -407,13 +501,20 @@ private actor MCPStdioClientRuntime {
     }
   }
 
-  private func cancel(id: MCPRequestID, reason: String?) async throws {
-    guard let entry = pending.removeValue(forKey: id) else { return }
+  private func cancel(
+    id: MCPRequestID, generation: UInt64, exchangeID: UUID, reason: String?
+  ) async throws {
+    guard generation == self.generation, let entry = pending[id], entry.exchangeID == exchangeID
+    else {
+      return
+    }
+    pending.removeValue(forKey: id)
     rememberCancelled(id: id, progressToken: entry.progressToken)
     guard let writer else {
       entry.continuation.finish(throwing: MCPStdioError.processNotRunning)
       throw MCPStdioError.processNotRunning
     }
+    let cancellationGeneration = self.generation
     let params = MCPCancelledParams(requestID: id, reason: reason)
     let notification = try MCPWireNotification(
       method: "notifications/cancelled",
@@ -424,7 +525,8 @@ private actor MCPStdioClientRuntime {
       entry.continuation.finish(throwing: CancellationError())
     } catch {
       entry.continuation.finish(throwing: error)
-      await shutdown()
+      guard cancellationGeneration == self.generation else { throw error }
+      await shutdown(reason: .transportFailure)
       throw error
     }
   }
@@ -461,6 +563,9 @@ private actor MCPStdioClientRuntime {
     guard generation == self.generation else { return }
     writer = nil
     processExitStatus = status
+    // Admission closes immediately. Do not finish pending streams here: the
+    // last stdout bytes may still contain their complete terminal responses.
+    notifyTerminal(.processExited(status: status), generation: generation)
   }
 
   private func normalizedWriteFailure(_ error: Error, processBox: MCPProcessBox) async -> Error {
@@ -486,6 +591,7 @@ private actor MCPStdioClientRuntime {
   private func outputEnded(generation: UInt64, error: Error?) async {
     guard generation == self.generation else { return }
     let observedExitStatus = await observedProcessExitStatus()
+    guard generation == self.generation else { return }
     let failure: Error
     if let observedExitStatus, !pending.isEmpty {
       failure = MCPStdioError.processExited(status: observedExitStatus)
@@ -496,10 +602,21 @@ private actor MCPStdioClientRuntime {
     } else {
       failure = MCPStdioError.io("stdout closed")
     }
-    await failConnection(failure)
+    let reason: MCPStdioClientTerminalEvent.Reason
+    if let observedExitStatus {
+      reason = .processExited(status: observedExitStatus)
+    } else if let error {
+      reason = terminalReason(for: error)
+    } else {
+      reason = .outputClosed
+    }
+    await failConnection(failure, reason: reason)
   }
 
-  private func failConnection(_ error: Error) async {
+  private func failConnection(
+    _ error: Error, reason: MCPStdioClientTerminalEvent.Reason = .transportFailure
+  ) async {
+    if let activeLaunchGeneration { notifyTerminal(reason, generation: activeLaunchGeneration) }
     guard !shuttingDown else {
       finishAll(throwing: error)
       return
@@ -534,13 +651,14 @@ private actor MCPStdioClientRuntime {
         _ = await Self.waitForExit(processBox.process, attempts: 10)
       }
       try? processBox.stdoutPipe.fileHandleForReading.close()
-      try? processBox.stderrPipe.fileHandleForReading.close()
+      try? processBox.stderrPipe?.fileHandleForReading.close()
     }
     if let writer {
       do {
         try await writer.close()
       } catch {
-        if let handler = configuration.diagnosticHandler {
+        if configuration.stderrPolicy == .diagnostics, let handler = configuration.diagnosticHandler
+        {
           await handler("stdin close failed during stdio shutdown: \(reason)")
         }
       }
@@ -559,6 +677,29 @@ private actor MCPStdioClientRuntime {
     let waiters = shutdownWaiters
     shutdownWaiters.removeAll(keepingCapacity: true)
     for waiter in waiters { waiter.resume() }
+  }
+
+  private func requireOpenAllowed() throws {
+    if configuration.restartPolicy == .singleLaunch, singleLaunchTerminated {
+      throw MCPStdioError.processNotRunning
+    }
+  }
+
+  private func notifyTerminal(_ reason: MCPStdioClientTerminalEvent.Reason, generation: UInt64) {
+    if configuration.restartPolicy == .singleLaunch { singleLaunchTerminated = true }
+    guard notifiedGeneration != generation else { return }
+    notifiedGeneration = generation
+    configuration.terminalHandler?(.init(generation: generation, reason: reason))
+  }
+
+  private func terminalReason(for error: Error) -> MCPStdioClientTerminalEvent.Reason {
+    guard let error = error as? MCPStdioError else { return .transportFailure }
+    switch error {
+    case .processExited(let status): return .processExited(status: status)
+    case .lineTooLarge, .embeddedNewline, .truncatedFrame, .unexpectedMessage:
+      return .protocolFailure
+    default: return .transportFailure
+    }
   }
 
   private func finishAll(throwing error: Error) {

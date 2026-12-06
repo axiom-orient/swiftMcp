@@ -70,11 +70,14 @@ public struct MCPStdioLimits: Sendable, Hashable {
   public let maximumFrameBytes: Int
   public let readChunkBytes: Int
   public let jsonLimits: MCPJSONLimits
+  /// Pending complete raw lines per reader. The frame byte limit applies separately.
+  public let maximumBufferedLines: Int
 
   public init(
     maximumFrameBytes: Int = MCPJSONLimits.default.maximumDocumentBytes,
     readChunkBytes: Int = 16_384,
-    jsonLimits: MCPJSONLimits = .default
+    jsonLimits: MCPJSONLimits = .default,
+    maximumBufferedLines: Int = 256
   ) throws {
     guard maximumFrameBytes > 0 else {
       throw MCPJSONError.invalidField(field: "maximumFrameBytes", reason: "must be positive")
@@ -82,10 +85,15 @@ public struct MCPStdioLimits: Sendable, Hashable {
     guard readChunkBytes > 0 else {
       throw MCPJSONError.invalidField(field: "readChunkBytes", reason: "must be positive")
     }
+    guard (1...256).contains(maximumBufferedLines) else {
+      throw MCPJSONError.invalidField(
+        field: "maximumBufferedLines", reason: "must be between 1 and 256")
+    }
     try jsonLimits.validate()
     self.maximumFrameBytes = maximumFrameBytes
     self.readChunkBytes = readChunkBytes
     self.jsonLimits = jsonLimits
+    self.maximumBufferedLines = maximumBufferedLines
   }
 
   public static let `default` = MCPStdioLimits(
@@ -102,6 +110,7 @@ public struct MCPStdioLimits: Sendable, Hashable {
     maximumFrameBytes = uncheckedMaximumFrameBytes
     self.readChunkBytes = readChunkBytes
     self.jsonLimits = jsonLimits
+    maximumBufferedLines = 256
   }
 }
 
@@ -637,7 +646,7 @@ public enum MCPStdioIO {
     limits: MCPStdioLimits = .default
   ) -> AsyncThrowingStream<Data, Error> {
     let pair = AsyncThrowingStream<Data, Error>.makeStream(
-      bufferingPolicy: .bufferingNewest(256))
+      bufferingPolicy: .bufferingNewest(limits.maximumBufferedLines))
     do {
       // The caller owns the supplied FileHandle. A reader-owned duplicate prevents process teardown
       // or another transport from closing/reusing the descriptor while this dispatch source is
