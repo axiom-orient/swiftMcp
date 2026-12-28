@@ -114,22 +114,22 @@ enum MCPConformanceServer {
         "additionalProperties": .bool(false),
       ]
     )
-    let tools = [echo, wait, streamingElicitation, logging, triggerToolChange, missingCapability]
+    // Header conformance invokes the first listed tool with an empty argument object.
+    let about = try MCPTool(
+      name: "about", description: "Read the implemented protocol revision.",
+      inputSchema: ["type": .string("object"), "additionalProperties": .bool(false)],
+      annotations: ["readOnlyHint": .bool(true)])
+    let tools = [
+      about, echo, wait, streamingElicitation, logging, triggerToolChange, missingCapability,
+    ]
+    .sorted { $0.name < $1.name }
 
     var builder = try MCPServerBuilder(
       implementation: try MCPImplementation(name: "mcp-conformance-server", version: "1.0.0"),
       instructions: "Deterministic MCP 2026-07-28 strict conformance fixture."
     )
     builder.setToolResolver { name, _ in
-      switch name {
-      case echo.name: echo
-      case wait.name: wait
-      case streamingElicitation.name: streamingElicitation
-      case logging.name: logging
-      case triggerToolChange.name: triggerToolChange
-      case missingCapability.name: missingCapability
-      default: nil
-      }
+      tools.first { $0.name == name }
     }
     builder.enableToolListChanged()
     try builder.register(MCPStandardMethods.listTools) { _, _ in
@@ -137,6 +137,10 @@ enum MCPConformanceServer {
     }
     try builder.register(MCPStandardMethods.callTool) { params, context in
       switch params.name {
+      case "about":
+        return try MCPCallToolResult(
+          content: [.text(MCPTextContent(text: MCPProtocolVersion.current.rawValue))])
+
       case "echo":
         guard case .string(let text)? = params.arguments["text"] else {
           return try MCPCallToolResult(

@@ -18,6 +18,7 @@ let package = Package(
     .library(name: "MCPTasks", targets: ["MCPTasks"]),
     .library(name: "MCPHTTPClient", targets: ["MCPHTTPClient"]),
     .library(name: "MCPHTTPServer", targets: ["MCPHTTPServer"]),
+    .library(name: "MCPStdioShared", targets: ["MCPStdioShared"]),
     .library(name: "MCPStdioClient", targets: ["MCPStdioClient"]),
     .library(name: "MCPStdioServer", targets: ["MCPStdioServer"]),
     .library(name: "MCPDeclarations", targets: ["MCPDeclarations"]),

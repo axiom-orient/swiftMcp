@@ -37,4 +37,6 @@
 
 ## 검증 한계
 
-[공식 적합성 도구](https://github.com/modelcontextprotocol/conformance)의 0.2.0에서 2026-07-28 고정 목록은 필수 시나리오 69개를 제시했다. 로컬 서버의 server-stateless와 tools-list를 대상으로 검사했다. 전체 점수, 실서비스 인증, 모든 전송, 실제 Siri 또는 모든 화면의 성능을 뜻하지 않는다.
+[공식 적합성 도구](https://github.com/modelcontextprotocol/conformance)의 0.2.0에서 2026-07-28 고정 목록은 필수 시나리오 69개를 제시했다. 로컬 서버에서 server-stateless, tools-list, dns-rebinding-protection 및 별도 보류 시나리오 http-header-validation을 실행했다. HTTP 검사기는 첫 도구를 빈 인자로 호출한다. 필수 text를 가진 echo를 첫 도구로 썼을 때 -32602를 관찰했다. 인자가 없는 about을 등록하고 목록을 이름순으로 정렬한 뒤 네 시나리오가 통과했다. 프롬프트 변경 알림은 미지원으로 건너뛰었다. 전체 점수, 실서비스 인증, 모든 전송, 실제 Siri 또는 모든 화면의 성능을 뜻하지 않는다.
+
+MCPStdioShared는 줄 단위 입출력, 자원 한도와 파이프 종료만 공개한다. 호스트별 메시지 의미와 실행 권한은 소유하지 않는다.
