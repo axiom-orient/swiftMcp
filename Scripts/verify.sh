@@ -36,20 +36,15 @@ if [[ "$VERIFY_OWNS_SCRATCH" == true ]]; then
 fi
 
 printf '\n== repository contract ==\n'
-grep -q '// swift-tools-version: 6.2' Package.swift
+grep -q '// swift-tools-version: 6.4' Package.swift
 grep -q '.swiftLanguageMode(.v6)' Package.swift
 grep -q 'swiftLanguageModes: \[.v6\]' Package.swift
-! grep -q '\.package(' Package.swift
-! test -e Package.resolved
-printf 'PASS self-contained SwiftPM package\n'
+printf 'PASS SwiftPM package manifest\n'
 
 printf '\n== strict protocol surface ==\n'
-CORE_PATHS=(Package.swift Sources/MCP Sources/MCPHTTPShared Sources/MCPHTTPClient Sources/MCPHTTPServer Sources/MCPStdioShared Sources/MCPStdioClient Sources/MCPStdioServer Sources/MCPConformanceClient Sources/MCPConformanceServer)
+CORE_PATHS=(Package.swift Sources)
 for pattern in \
   '20(24|25)-[0-9]{2}-[0-9]{2}' \
-  '"(initialize|notifications/initialized)"' \
-  '"resources/(subscribe|unsubscribe)"' \
-  '"logging/setLevel"' \
   '\bMCP(Initialize|Session|Migration|Legacy|Compatibility)[A-Za-z0-9_]*\b' \
   '"(mcp-session-id|last-event-id)"[[:space:]]*:'; do
   if rg -n -i --glob '*.swift' --glob '*.c' --glob '*.h' "$pattern" "${CORE_PATHS[@]}"; then
@@ -58,27 +53,13 @@ for pattern in \
   fi
 done
 
-XCODE_PATH=Sources/MCPXcode/MCPXcode.swift
-test -f "$XCODE_PATH" || { echo 'FAIL MCPXcode boundary is missing' >&2; exit 1; }
-for revision in 2024-11-05 2025-03-26 2025-06-18; do
-  rg -q "= \"$revision\"" "$XCODE_PATH" || {
-    printf 'FAIL missing qualified Xcode revision: %s\n' "$revision" >&2
-    exit 1
-  }
-done
-for method in '"initialize"' '"notifications/initialized"' '"tools/list"' '"tools/call"'; do
-  rg -q "$method" "$XCODE_PATH" || {
-    printf 'FAIL missing Xcode method: %s\n' "$method" >&2
-    exit 1
-  }
-done
-for pattern in '"resources/(subscribe|unsubscribe)"' '"logging/setLevel"' '"sampling/createMessage"' '"roots/list"' '"elicitation/create"' '"mcp-session-id"' '"last-event-id"'; do
-  if rg -n -i "$pattern" "$XCODE_PATH"; then
-    printf 'FAIL forbidden Xcode surface: %s\n' "$pattern" >&2
-    exit 1
-  fi
-done
-printf 'PASS strict modern core + sealed Xcode compatibility boundary\n'
+# Retired names are literals only in the registry's rejection set.
+if rg -n '"(initialize|notifications/initialized|resources/subscribe|resources/unsubscribe|logging/setLevel|ping)"' Sources --glob '!MCPMethodRegistry.swift'; then
+  echo 'FAIL retired RPC in a production caller' >&2
+  exit 1
+fi
+test ! -d Sources/MCPXcode || { echo 'FAIL legacy Xcode transport' >&2; exit 1; }
+printf 'PASS stateless MCP 2026-07-28 only\n'
 
 printf '\n== Tasks extension boundary ==\n'
 test -f Sources/MCPTasks/MCPTasksModels.swift || { echo 'FAIL MCPTasks product is missing' >&2; exit 1; }

@@ -1,3 +1,5 @@
+> Historical record for revision 87e5fb8. The current SDK has retired the Xcode adapter.
+
 # Xcode MCP live qualification
 
 `MCPXcode` supports Apple's external-agent `xcrun mcpbridge` tools surface on Xcode 26.3+. A revision is

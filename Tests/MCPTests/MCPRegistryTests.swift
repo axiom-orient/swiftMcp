@@ -131,6 +131,9 @@ final class MCPRegistryTests: XCTestCase {
 
   func testRetiredCoreMethodsCannotReturnThroughExtensionRegistry() {
     for method in [
+      "initialize", "notifications/initialized", "ping",
+      "resources/subscribe", "resources/unsubscribe", "logging/setLevel",
+      "sampling/createMessage", "roots/list", "elicitation/create", "tasks/list", "tasks/result",
       "notifications/elicitation/complete",
       "notifications/roots/list_changed",
       "notifications/tasks/status",

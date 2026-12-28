@@ -1,4 +1,6 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.4
+
+import CompilerPluginSupport
 import PackageDescription
 
 let strictSwiftSettings: [SwiftSetting] = [
@@ -18,9 +20,14 @@ let package = Package(
     .library(name: "MCPHTTPServer", targets: ["MCPHTTPServer"]),
     .library(name: "MCPStdioClient", targets: ["MCPStdioClient"]),
     .library(name: "MCPStdioServer", targets: ["MCPStdioServer"]),
-    .library(name: "MCPXcode", targets: ["MCPXcode"]),
+    .library(name: "MCPDeclarations", targets: ["MCPDeclarations"]),
+    .library(name: "MCPControls", targets: ["MCPControls"]),
+    .library(name: "MCPAppIntents", targets: ["MCPAppIntents"]),
     .executable(name: "mcp-conformance-client", targets: ["MCPConformanceClient"]),
     .executable(name: "mcp-conformance-server", targets: ["MCPConformanceServer"]),
+  ],
+  dependencies: [
+    .package(url: "https://github.com/swiftlang/swift-syntax.git", "603.0.2"..<"605.0.0")
   ],
   targets: [
     .target(name: "MCP", swiftSettings: strictSwiftSettings),
@@ -39,8 +46,21 @@ let package = Package(
     .target(
       name: "MCPStdioServer", dependencies: ["MCP", "MCPStdioShared"],
       swiftSettings: strictSwiftSettings),
+    .macro(
+      name: "MCPDeclarationMacros",
+      dependencies: [
+        .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
+        .product(name: "SwiftSyntax", package: "swift-syntax"),
+        .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
+        .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
+      ], swiftSettings: strictSwiftSettings),
     .target(
-      name: "MCPXcode", dependencies: ["MCP", "MCPStdioShared"],
+      name: "MCPDeclarations", dependencies: ["MCP", "MCPDeclarationMacros"],
+      swiftSettings: strictSwiftSettings),
+    .target(
+      name: "MCPControls", dependencies: ["MCPDeclarations"], swiftSettings: strictSwiftSettings),
+    .target(
+      name: "MCPAppIntents", dependencies: ["MCPDeclarations", "MCPDeclarationMacros"],
       swiftSettings: strictSwiftSettings),
     .executableTarget(
       name: "MCPConformanceClient", dependencies: ["MCP", "MCPHTTPClient", "MCPStdioClient"],
@@ -48,6 +68,10 @@ let package = Package(
     .executableTarget(
       name: "MCPConformanceServer",
       dependencies: ["MCP", "MCPHTTPServer", "MCPStdioServer"],
+      swiftSettings: strictSwiftSettings),
+    .testTarget(
+      name: "MCPDeclarationsTests",
+      dependencies: ["MCPDeclarations", "MCPAppIntents", "MCPControls"],
       swiftSettings: strictSwiftSettings),
     .testTarget(name: "MCPTests", dependencies: ["MCP"], swiftSettings: strictSwiftSettings),
     .testTarget(
@@ -67,11 +91,7 @@ let package = Package(
       ], swiftSettings: strictSwiftSettings),
     .testTarget(
       name: "MCPProductImportTests",
-      dependencies: ["MCPHTTPClient", "MCPStdioClient", "MCPTasks", "MCPXcode"],
-      swiftSettings: strictSwiftSettings),
-    .testTarget(
-      name: "MCPXcodeTests", dependencies: ["MCP", "MCPXcode"],
-      resources: [.copy("Fixtures")],
+      dependencies: ["MCPHTTPClient", "MCPStdioClient", "MCPTasks"],
       swiftSettings: strictSwiftSettings),
     .testTarget(
       name: "MCPServerProductImportTests", dependencies: ["MCPHTTPServer", "MCPStdioServer"],

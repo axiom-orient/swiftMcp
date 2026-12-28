@@ -69,7 +69,7 @@ public struct MCPMethodDescriptor: Sendable, Hashable {
       isExtension
       ? namespacedExtension || standardAugmentation || officialExtensionMethod
       : MCPMethodRegistry.isValidMethodName(name, extensionMethod: false)
-    guard validName, !isExtension || !MCPMethodRegistry.isRetiredCoreMethodName(name) else {
+    guard validName, !MCPMethodRegistry.isRetiredCoreMethodName(name) else {
       throw MCPRegistryError.invalidMethodName(name)
     }
     if case .parameter(let parameter) = httpNameSource, parameter.isEmpty {
@@ -350,6 +350,10 @@ public struct MCPMethodRegistry: Sendable, Equatable {
   }
 
   private static let retiredCoreMethodNames: Set<String> = [
+    "initialize", "notifications/initialized", "ping",
+    "resources/subscribe", "resources/unsubscribe", "logging/setLevel",
+    "sampling/createMessage", "roots/list", "elicitation/create",
+    "tasks/list", "tasks/result",
     "notifications/elicitation/complete",
     "notifications/roots/list_changed",
     "notifications/tasks/status",

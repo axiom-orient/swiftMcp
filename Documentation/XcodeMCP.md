@@ -1,3 +1,5 @@
+> Historical record for revision 87e5fb8. The current SDK has retired the Xcode adapter.
+
 # MCPXcode
 
 `MCPXcode` is a narrow macOS adapter for Apple's `xcrun mcpbridge` on Xcode 26.3+. It is not a
