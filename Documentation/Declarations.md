@@ -32,7 +32,7 @@ actor Notes {
 
 ~~~swift
 let store = Notes()
-let catalog = try MCPDeclaredTools(await store.mcpDeclarations())
+let catalog = try await MCPDeclaredTools(sources: [store])
 var builder = try MCPServerBuilder(implementation: MCPImplementation(name: "Notes", version: "1"))
 try catalog.install(
   on: &builder,
@@ -58,5 +58,19 @@ let open = MCPControl("openPanel", description: "Open the panel",
 revision은 계정, 창, 대상, 값과 권한이 바뀔 때 교체하는 공개 가능한 불투명 문자열이다. nil은 해당 컨트롤을 숨긴다. 변경 뒤 새 선언을 조회한다. UIKit과 AppKit에서는 해당 창의 버튼과 같은 함수를 activate에 연결한다. 비동기 저장은 서비스 동작을 쓴다. 이 API는 앱이 노출한 요소만 제어한다.
 
 기존 AppIntent에는 @MCPIntent(.readOnly, description: "Read a label.")을 붙이고 타입의 mcpIntentAction()을 호출한다. [예제](../Tests/MCPDeclarationsTests/AppleTests.swift)는 실제 perform과 반환값을 사용한다. 시스템 인증이나 포그라운드 실행이 필요한 Intent는 직접 실행하지 않는다. 앱 권한은 별도로 검사한다. AppEntity 입력은 기존 ID로 재조회한다. 사용자 검토가 필요한 변경을 단순 조회로 등록하지 않는다. Siri AI의 별도 [프리뷰 배포 조건](https://developer.apple.com/documentation/appintents/siri-ai-developer-preview)은 이 라이브러리의 최소 OS와 구분한다.
+
+서비스와 컨트롤, Intent를 함께 등록할 수 있다. 같은 이름을 두 번 선언하면 현재 숨겨진 동작이어도 등록을 거절한다.
+
+~~~swift
+import MCPAppIntents
+import MCPControls
+
+let catalog = try await MCPDeclaredTools(sources: [
+  store, toggle, open, MCPIntentSource([LabelIntent.self])
+])
+let actions = try await catalog.available()
+~~~
+
+이 목록은 조회 시점의 스냅샷이다. 화면이나 계정이 바뀌면 다시 구성한다. 과거 승인을 새 대상에 재사용하지 않는다. 지원하지 않는 Intent가 있으면 구성 오류를 처리한다.
 
 [설계와 프로토콜 비교](ModernMCP.md)

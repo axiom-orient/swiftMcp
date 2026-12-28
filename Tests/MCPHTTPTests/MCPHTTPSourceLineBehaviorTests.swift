@@ -13,27 +13,13 @@ import XCTest
 final class MCPHTTPSourceLineBehaviorTests: XCTestCase {
   private let endpoint = URL(string: "http://127.0.0.1:9000/mcp")!
 
-  private func request(id: Int64 = 1) throws -> MCPWireRequest {
-    let metadata = try MCPRequestMetadata(
-      clientCapabilities: MCPClientCapabilities(),
-      clientInfo: MCPImplementation(name: "http-source-client", version: "1.0.0")
-    )
-    return try MCPWireRequest(
-      id: MCPRequestID(id),
-      method: "server/discover",
-      params: metadata.inserting(into: [:])
-    )
-  }
-
-  private func exchange(request: MCPWireRequest) throws -> (
+  private func exchange() throws -> (
     delegate: MCPHTTPExchangeDelegate,
     frames: AsyncThrowingStream<MCPWireMessage, Error>,
     task: URLSessionDataTask
   ) {
     let pair = AsyncThrowingStream<MCPWireMessage, Error>.makeStream()
     let delegate = try MCPHTTPExchangeDelegate(
-      request: request,
-      catalog: MCPHTTPToolCatalog(),
       jsonLimits: .default,
       maximumResponseBytes: 1_024,
       maximumEventBytes: 1_024,
@@ -97,8 +83,7 @@ final class MCPHTTPSourceLineBehaviorTests: XCTestCase {
   }
 
   func testClientRejectsSuccessfulResponseWithUnsupportedContentType() async throws {
-    let request = try request()
-    let exchange = try exchange(request: request)
+    let exchange = try exchange()
     receive(
       exchange,
       response: try response(status: 200, headers: ["Content-Type": "text/plain"])
@@ -114,8 +99,7 @@ final class MCPHTTPSourceLineBehaviorTests: XCTestCase {
   }
 
   func testClientPreservesJSONRPCFailuresButReportsNonProtocolHTTPFailures() async throws {
-    let request = try request(id: 7)
-    let protocolExchange = try exchange(request: request)
+    let protocolExchange = try exchange()
     let protocolError = MCPWireMessage.error(
       MCPWireErrorResponse(id: MCPRequestID(7), error: .methodNotFound)
     )
@@ -134,7 +118,7 @@ final class MCPHTTPSourceLineBehaviorTests: XCTestCase {
     let protocolEnd = try await protocolIterator.next()
     XCTAssertNil(protocolEnd)
 
-    let nonProtocolExchange = try exchange(request: request)
+    let nonProtocolExchange = try exchange()
     receive(
       nonProtocolExchange,
       response: try response(
@@ -160,8 +144,7 @@ final class MCPHTTPSourceLineBehaviorTests: XCTestCase {
   }
 
   func testClientRejectsTruncatedSSEAndConnectionsClosedBeforeHeaders() async throws {
-    let request = try request()
-    let truncatedExchange = try exchange(request: request)
+    let truncatedExchange = try exchange()
     receive(
       truncatedExchange,
       response: try response(status: 200, headers: ["Content-Type": "text/event-stream"]),
@@ -176,7 +159,7 @@ final class MCPHTTPSourceLineBehaviorTests: XCTestCase {
       XCTAssertEqual(error, .malformedSSE("stream ended before an event delimiter"))
     }
 
-    let unopenedExchange = try exchange(request: request)
+    let unopenedExchange = try exchange()
     unopenedExchange.delegate.urlSession(
       URLSession.shared,
       task: unopenedExchange.task,

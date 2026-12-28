@@ -111,7 +111,8 @@ public struct MCPClientExchange: Sendable {
   }
 
   public func cancel(reason: String? = nil) async throws {
-    try await cancelValue(reason)
+    // A cancelled caller must still finish the transport's cancellation write.
+    try await Task { try await cancelValue(reason) }.value
   }
 }
 
@@ -138,6 +139,18 @@ public protocol MCPClientRegistryReportingTransport: MCPClientTransport {
 /// client's validation catalog.
 public protocol MCPClientToolCatalogInvalidatingTransport: MCPClientTransport {
   func invalidateToolCatalog() async
+}
+
+/// Apply transport-specific bindings only after the client validates the full exchange.
+/// The snapshot also guards against an independent transport invalidation.
+package protocol MCPToolListingTransport: MCPClientToolCatalogInvalidatingTransport {
+  var catalogGeneration: UInt64 { get }
+  func acceptTools(_ tools: [MCPTool], cursor: String?, generation: UInt64?) -> [MCPTool]
+}
+
+private struct MCPListingGeneration: Sendable {
+  let client: UInt64
+  let transport: UInt64?
 }
 
 public struct MCPClientConfiguration: Sendable {
@@ -234,15 +247,20 @@ private actor MCPClientToolCatalog {
   private var tools: [String: MCPCompiledClientTool] = [:]
   private var generation: UInt64 = 0
 
-  func snapshotGeneration() -> UInt64 { generation }
+  func snapshotGeneration(_ transport: any MCPClientTransport) -> MCPListingGeneration {
+    MCPListingGeneration(
+      client: generation, transport: (transport as? any MCPToolListingTransport)?.catalogGeneration)
+  }
 
   func record(
     _ compiledTools: [MCPCompiledClientTool],
     requestedCursor: String?,
-    expectedGeneration: UInt64
-  ) throws {
-    guard generation == expectedGeneration else { return }
-    var next = requestedCursor == nil ? [:] : tools
+    expectedGeneration: MCPListingGeneration,
+    transport: any MCPClientTransport
+  ) throws -> [MCPTool] {
+    try Task.checkCancellation()
+    let current = generation == expectedGeneration.client
+    var next = requestedCursor == nil || !current ? [:] : tools
     for compiled in compiledTools {
       let name = compiled.definition.name
       guard next[name] == nil else {
@@ -251,7 +269,20 @@ private actor MCPClientToolCatalog {
       }
       next[name] = compiled
     }
-    tools = next
+    let definitions = compiledTools.map(\.definition)
+    let accepted =
+      (transport as? any MCPToolListingTransport)?.acceptTools(
+        definitions, cursor: requestedCursor,
+        generation: current ? expectedGeneration.transport : nil
+      ) ?? definitions
+    if current {
+      if accepted.count != definitions.count {
+        let names = Set(accepted.map(\.name))
+        for tool in definitions where !names.contains(tool.name) { next[tool.name] = nil }
+      }
+      tools = next
+    }
+    return accepted
   }
 
   func tool(named name: String) -> MCPCompiledClientTool? { tools[name] }
@@ -469,7 +500,7 @@ public struct MCPClient: Sendable {
     let rawParams = method.encodeParams(params)
     let toolCatalogGeneration =
       method.descriptor.name == MCPStandardMethods.listTools.descriptor.name
-      ? await toolCatalog.snapshotGeneration() : nil
+      ? await toolCatalog.snapshotGeneration(transport) : nil
     let knownTool = try await validateToolRequestIfKnown(
       descriptor: method.descriptor,
       params: rawParams
@@ -525,6 +556,16 @@ public struct MCPClient: Sendable {
 
   public func invalidateCache(_ invalidation: MCPCacheInvalidation = .all) async throws {
     let token = await cacheEpochs.beginInvalidation(invalidation)
+    let clearsTools =
+      switch invalidation {
+      case .all, .tools: true
+      case .endpoint(let endpoint): endpoint == transport.endpointIdentity
+      default: false
+      }
+    if clearsTools {
+      await toolCatalog.removeAll()
+      await (transport as? any MCPClientToolCatalogInvalidatingTransport)?.invalidateToolCatalog()
+    }
     do {
       try await configuration.cache?.invalidate(invalidation)
       await cacheEpochs.finishInvalidation(token, succeeded: true)
@@ -557,7 +598,7 @@ public struct MCPClient: Sendable {
     params: MCPJSONValue,
     rawResult: [String: MCPJSONValue],
     knownTool: MCPCompiledClientTool?,
-    toolCatalogGeneration: UInt64?
+    toolCatalogGeneration: MCPListingGeneration?
   ) async throws -> [String: MCPJSONValue] {
     if descriptor.name == MCPStandardMethods.listTools.descriptor.name {
       // Tool schemas are an independent trust boundary. A client may safely
@@ -566,10 +607,8 @@ public struct MCPClient: Sendable {
       let result = try MCPListToolsResult(json: .object(rawResult))
       var names = Set<String>()
       var compiledTools: [MCPCompiledClientTool] = []
-      var acceptedTools: [MCPTool] = []
       var rejectedToolRequiresHostValidator = false
       compiledTools.reserveCapacity(result.tools.count)
-      acceptedTools.reserveCapacity(result.tools.count)
       for tool in result.tools {
         guard names.insert(tool.name).inserted else {
           throw MCPClientError.protocolViolation(
@@ -579,7 +618,6 @@ public struct MCPClient: Sendable {
           let compiled = try MCPCompiledClientTool(
             tool: tool, validator: configuration.schemaValidator)
           compiledTools.append(compiled)
-          acceptedTools.append(tool)
         } catch {
           rejectedToolRequiresHostValidator =
             rejectedToolRequiresHostValidator || Self.schemaRequiresHostValidator(error)
@@ -598,7 +636,7 @@ public struct MCPClient: Sendable {
       // A listing whose only tools require a host-provided validator must not silently
       // look like an empty, successful catalog. Locally unsafe tools may still be
       // excluded (including an all-rejected page), while mixed listings remain usable.
-      if !result.tools.isEmpty && acceptedTools.isEmpty && rejectedToolRequiresHostValidator {
+      if !result.tools.isEmpty && compiledTools.isEmpty && rejectedToolRequiresHostValidator {
         throw MCPClientError.protocolViolation(
           "tools/list contains no tool whose input/output schema this client can validate"
         )
@@ -607,10 +645,10 @@ public struct MCPClient: Sendable {
       guard let toolCatalogGeneration else {
         throw MCPClientError.protocolViolation("tools/list catalog generation was not captured")
       }
-      try await toolCatalog.record(
+      let acceptedTools = try await toolCatalog.record(
         compiledTools,
         requestedCursor: listParams.cursor,
-        expectedGeneration: toolCatalogGeneration
+        expectedGeneration: toolCatalogGeneration, transport: transport
       )
       return MCPListToolsResult(
         tools: acceptedTools,
@@ -1529,16 +1567,7 @@ public struct MCPClient: Sendable {
         throw MCPClientError.protocolViolation(
           "server sent an unrequested tools/list_changed notification")
       }
-      let token = await cacheEpochs.beginInvalidation(.tools)
-      await toolCatalog.removeAll()
-      await (transport as? any MCPClientToolCatalogInvalidatingTransport)?.invalidateToolCatalog()
-      do {
-        try await configuration.cache?.invalidate(.tools)
-        await cacheEpochs.finishInvalidation(token, succeeded: true)
-      } catch {
-        await cacheEpochs.finishInvalidation(token, succeeded: false)
-        throw error
-      }
+      try await invalidateCache(.tools)
     case "notifications/prompts/list_changed":
       guard accepted.promptsListChanged else {
         throw MCPClientError.protocolViolation(

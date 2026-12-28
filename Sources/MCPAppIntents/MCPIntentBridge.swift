@@ -7,6 +7,18 @@
     static func mcpIntentAction() throws -> MCPDeclaredAction
   }
 
+  public struct MCPIntentSource: MCPActionSource {
+    private let intents: [any MCPIntentDeclaration.Type]
+
+    public init(_ intents: [any MCPIntentDeclaration.Type]) {
+      self.intents = intents
+    }
+
+    public func mcpDeclarations() throws -> [MCPDeclaredAction] {
+      try intents.map { try $0.mcpIntentAction() }
+    }
+  }
+
   @attached(member, names: named(mcpIntentAction))
   @attached(extension, conformances: MCPIntentDeclaration)
   public macro MCPIntent(_ kind: MCPActionKind, description: String, name: String? = nil) =

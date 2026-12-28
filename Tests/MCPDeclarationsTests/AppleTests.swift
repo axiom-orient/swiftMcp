@@ -18,7 +18,8 @@
   }
 
   @Test func appIntentUsesTypedValue() async throws {
-    let action = try LabelIntent.mcpIntentAction()
+    let catalog = try await MCPDeclaredTools(sources: [MCPIntentSource([LabelIntent.self])])
+    let action = try #require(try await catalog.available().first)
     #expect(
       try await action.call(arguments: .object(["label": .string("hello")])) == .string("hello"))
   }

@@ -43,6 +43,17 @@ public struct MCPDeclaredTools: Sendable {
   private let actions: [String: MCPDeclaredAction]
   private let ordered: [MCPDeclaredAction]
 
+  /// Resolve sources in registration order. Reject collisions before checking availability.
+  public init(sources: [any MCPActionSource]) async throws {
+    var declarations: [MCPDeclaredAction] = []
+    for source in sources {
+      try Task.checkCancellation()
+      declarations += try await source.mcpDeclarations()
+    }
+    try Task.checkCancellation()
+    try self.init(declarations)
+  }
+
   public init(_ actions: [MCPDeclaredAction]) throws {
     var indexed: [String: MCPDeclaredAction] = [:]
     let sorted = actions.sorted { $0.tool.name < $1.tool.name }

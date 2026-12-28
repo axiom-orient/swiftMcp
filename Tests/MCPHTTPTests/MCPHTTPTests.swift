@@ -1509,6 +1509,12 @@ final class MCPHTTPTests: XCTestCase {
       let listedTools = try await client.listTools()
       XCTAssertEqual(listedTools.tools.map(\.name), [tool.name])
       XCTAssertTrue(transport.toolCatalog.rejectedTools.isEmpty)
+      try await client.invalidateCache(.endpoint("another-server"))
+      XCTAssertNotNil(transport.toolCatalog.schema(for: tool.name))
+      try await client.invalidateCache(.tools)
+      XCTAssertNil(transport.toolCatalog.schema(for: tool.name))
+      _ = try await client.listTools()
+      XCTAssertNotNil(transport.toolCatalog.schema(for: tool.name))
 
       let progress = HTTPValueCapture<Double>()
       let result = try await client.callTool(
@@ -1928,19 +1934,8 @@ final class MCPHTTPTests: XCTestCase {
   }
 
   func testClientRejectsRedirectWithoutForwardingAuthorization() async throws {
-    let metadata = try MCPRequestMetadata(
-      clientCapabilities: MCPClientCapabilities(),
-      clientInfo: implementation("redirect-client")
-    )
-    let request = try MCPWireRequest(
-      id: MCPRequestID(1),
-      method: "server/discover",
-      params: metadata.inserting(into: [:])
-    )
     let pair = AsyncThrowingStream<MCPWireMessage, Error>.makeStream()
     let delegate = try MCPHTTPExchangeDelegate(
-      request: request,
-      catalog: MCPHTTPToolCatalog(),
       jsonLimits: .default,
       maximumResponseBytes: 1_024,
       maximumEventBytes: 1_024,

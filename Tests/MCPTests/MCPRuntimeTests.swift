@@ -375,6 +375,45 @@ final class MCPRuntimeTests: XCTestCase {
     XCTAssertThrowsError(try second.execute(prepared)) { error in
       XCTAssertEqual(error as? MCPServerExecutionError, .preparedRequestOwnerMismatch)
     }
+    let copy = prepared
+    let exchange = try first.execute(prepared)
+    XCTAssertThrowsError(try first.execute(copy)) { error in
+      XCTAssertEqual(error as? MCPServerExecutionError, .preparedRequestAlreadyExecuted)
+    }
+    for try await _ in exchange.frames {}
+  }
+
+  func testCancellationDuringToolResolutionPreventsDispatch() async throws {
+    let started = AsyncStream<Void>.makeStream()
+    let gate = AsyncStream<Void>.makeStream()
+    let release = Task { for await _ in gate.stream {} }
+    let calls = RuntimeCounter()
+    let tool = try tool()
+    var builder = try MCPServerBuilder(implementation: implementation("server"))
+    builder.setToolResolver { _, _ in
+      started.continuation.finish()
+      await release.value
+      return tool
+    }
+    try builder.register(MCPStandardMethods.listTools) { _, _ in MCPListToolsResult(tools: [tool]) }
+    try builder.register(MCPStandardMethods.callTool) { _, _ in
+      _ = await calls.increment()
+      return try MCPCallToolResult(content: [])
+    }
+    let metadata = try MCPRequestMetadata(
+      clientCapabilities: MCPClientCapabilities(), clientInfo: implementation("client"))
+    let request = try MCPWireRequest(
+      id: MCPRequestID(1), method: "tools/call",
+      params: metadata.inserting(into: [
+        "name": .string(tool.name), "arguments": .object(["text": .string("test")]),
+      ]))
+    let exchange = try builder.build().execute(request)
+    for await _ in started.stream {}
+    await exchange.cancel()
+    gate.continuation.finish()
+    for try await _ in exchange.frames { XCTFail("cancelled request returned a frame") }
+    let count = await calls.current()
+    XCTAssertEqual(count, 0)
   }
 
   func testBuilderRejectsPartialFeaturesAndDerivesCapabilities() throws {

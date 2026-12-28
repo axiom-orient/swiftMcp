@@ -217,9 +217,6 @@ final class MCPHTTPExchangeDelegate: NSObject, URLSessionDataDelegate, @unchecke
   }
 
   private let lock = NSLock()
-  private let request: MCPWireRequest
-  private let catalog: MCPHTTPToolCatalog
-  private let catalogGeneration: UInt64?
   private let jsonLimits: MCPJSONLimits
   private let maximumResponseBytes: Int
   private let continuation: AsyncThrowingStream<MCPWireMessage, Error>.Continuation
@@ -233,17 +230,11 @@ final class MCPHTTPExchangeDelegate: NSObject, URLSessionDataDelegate, @unchecke
   private weak var task: URLSessionTask?
 
   init(
-    request: MCPWireRequest,
-    catalog: MCPHTTPToolCatalog,
-    catalogGeneration: UInt64? = nil,
     jsonLimits: MCPJSONLimits,
     maximumResponseBytes: Int,
     maximumEventBytes: Int,
     continuation: AsyncThrowingStream<MCPWireMessage, Error>.Continuation
   ) throws {
-    self.request = request
-    self.catalog = catalog
-    self.catalogGeneration = catalogGeneration
     self.jsonLimits = jsonLimits
     self.maximumResponseBytes = maximumResponseBytes
     self.continuation = continuation
@@ -414,29 +405,7 @@ final class MCPHTTPExchangeDelegate: NSObject, URLSessionDataDelegate, @unchecke
 
   private func deliver(_ data: Data) {
     do {
-      var message = try MCPWireMessage.decode(data, limits: jsonLimits)
-      if request.method == "tools/list", case .result(let result) = message {
-        let decoded = try MCPListToolsResult(json: .object(result.value))
-        let requestedCursor = try MCPListToolsParams(json: .object(request.params)).cursor
-        let accepted = catalog.registerValidTools(
-          decoded.tools,
-          requestedCursor: requestedCursor,
-          expectedGeneration: catalogGeneration
-        )
-        if accepted.count != decoded.tools.count {
-          let filtered = MCPListToolsResult(
-            tools: accepted,
-            nextCursor: decoded.nextCursor,
-            cache: decoded.cache,
-            metadata: decoded.metadata
-          )
-          message = .result(
-            MCPWireResult(
-              id: result.id, resultType: .complete, value: filtered.json.objectValue ?? [:])
-          )
-        }
-      }
-      yield(message)
+      yield(try MCPWireMessage.decode(data, limits: jsonLimits))
     } catch {
       fail(error)
     }
@@ -580,7 +549,7 @@ final class MCPHTTPSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked
 
 // Immutable request factory. Shared mutable tool metadata is delegated to the
 // lock-protected `MCPHTTPToolCatalog`.
-public final class MCPHTTPClientTransport: MCPClientToolCatalogInvalidatingTransport,
+public final class MCPHTTPClientTransport: MCPToolListingTransport,
   MCPClientRegistryReportingTransport,
   @unchecked Sendable
 {
@@ -619,6 +588,7 @@ public final class MCPHTTPClientTransport: MCPClientToolCatalogInvalidatingTrans
 
   public func open(_ request: MCPWireRequest) async throws -> MCPClientExchange {
     let descriptor = try registry.require(request.method)
+    let generation = catalogGeneration
     let toolSchema: MCPHTTPToolHeaderSchema?
     if request.method == "tools/call" {
       let params = try MCPCallToolParams(json: .object(request.params))
@@ -636,6 +606,10 @@ public final class MCPHTTPClientTransport: MCPClientToolCatalogInvalidatingTrans
       for: configuration.endpoint)
     {
       headers["Authorization"] = authorization
+    }
+    try Task.checkCancellation()
+    if request.method == "tools/call", generation != catalogGeneration {
+      throw MCPClientError.protocolViolation("tool catalog invalidated during authorization")
     }
     try headers.validate()
 
@@ -659,9 +633,6 @@ public final class MCPHTTPClientTransport: MCPClientToolCatalogInvalidatingTrans
     let pair = AsyncThrowingStream<MCPWireMessage, Error>.makeStream(
       bufferingPolicy: .bufferingNewest(4_096))
     let delegate = try MCPHTTPExchangeDelegate(
-      request: request,
-      catalog: toolCatalog,
-      catalogGeneration: request.method == "tools/list" ? toolCatalog.snapshotGeneration() : nil,
       jsonLimits: configuration.jsonLimits,
       maximumResponseBytes: configuration.maximumResponseBytes,
       maximumEventBytes: configuration.maximumEventBytes,
@@ -681,6 +652,16 @@ public final class MCPHTTPClientTransport: MCPClientToolCatalogInvalidatingTrans
         task.cancel()
       }
     )
+  }
+
+  package var catalogGeneration: UInt64 { toolCatalog.snapshotGeneration() }
+
+  package func acceptTools(_ tools: [MCPTool], cursor: String?, generation: UInt64?) -> [MCPTool] {
+    guard let generation else {
+      return tools.filter { (try? MCPHTTPToolHeaderSchema(tool: $0)) != nil }
+    }
+    return toolCatalog.registerValidTools(
+      tools, requestedCursor: cursor, expectedGeneration: generation)
   }
 
   public func invalidateToolCatalog() async {

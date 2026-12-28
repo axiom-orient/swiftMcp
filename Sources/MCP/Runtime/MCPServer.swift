@@ -266,6 +266,7 @@ public struct MCPServerBuilder: Sendable {
         }
         let result: Result
         do {
+          try Task.checkCancellation()
           result = try await handler(params, context)
         } catch let error as MCPRPCError {
           throw error
@@ -514,21 +515,16 @@ public struct MCPServerSubscriptionCancellation: Error, Sendable, Equatable,
 }
 
 private actor MCPExecutionControl {
-  private var task: Task<Void, Never>?
   private var cancellationReason: String?
   private var subscriptionHub: MCPSubscriptionHub?
   private var subscriptionHandle: MCPSubscriptionHubHandle?
   private var subscriptionCancellationRequested = false
   private var pendingSubscriptionCancellationReason: String?
 
-  func install(_ task: Task<Void, Never>) {
-    self.task = task
-    if cancellationReason != nil { task.cancel() }
-  }
-
-  func cancel(reason: String?) {
+  func cancel(_ task: Task<Void, Never>, reason: String?) {
+    guard !task.isCancelled else { return }
     cancellationReason = reason
-    task?.cancel()
+    task.cancel()
   }
 
   func installSubscription(
@@ -638,16 +634,33 @@ private actor MCPProgressGate {
 
 public enum MCPServerExecutionError: Error, Sendable, Equatable, CustomStringConvertible {
   case preparedRequestOwnerMismatch
+  case preparedRequestAlreadyExecuted
 
   public var description: String {
     switch self {
     case .preparedRequestOwnerMismatch:
       "Prepared request belongs to a different MCPServer instance"
+    case .preparedRequestAlreadyExecuted:
+      "Prepared request has already been executed"
+    }
+  }
+}
+
+/// Copies share one admission. The lock protects the sole mutable bit.
+private final class MCPExecutionClaim: @unchecked Sendable {
+  private let lock = NSLock()
+  private var consumed = false
+
+  func claim() throws {
+    try lock.withLock {
+      guard !consumed else { throw MCPServerExecutionError.preparedRequestAlreadyExecuted }
+      consumed = true
     }
   }
 }
 
 public struct MCPPreparedServerRequest: Sendable {
+  fileprivate let execution = MCPExecutionClaim()
   fileprivate let request: MCPWireRequest
   fileprivate let authorization: MCPAuthorizationContext
   public let descriptor: MCPMethodDescriptor
@@ -754,6 +767,7 @@ public struct MCPServer: Sendable {
     guard prepared.ownerID == ownerID else {
       throw MCPServerExecutionError.preparedRequestOwnerMismatch
     }
+    try prepared.execution.claim()
     return makeExchange(
       request: prepared.request,
       authorization: prepared.authorization,
@@ -778,7 +792,6 @@ public struct MCPServer: Sendable {
         control: control
       )
     }
-    Task { await control.install(task) }
     let cancelSubscription: @Sendable (String?) async -> Void
     if request.method == "subscriptions/listen" {
       cancelSubscription = { reason in await control.cancelSubscription(reason: reason) }
@@ -787,7 +800,7 @@ public struct MCPServer: Sendable {
     }
     return MCPServerExchange(
       frames: pair.stream,
-      cancel: { reason in await control.cancel(reason: reason) },
+      cancel: { reason in await control.cancel(task, reason: reason) },
       cancelSubscription: cancelSubscription
     )
   }
@@ -829,12 +842,14 @@ public struct MCPServer: Sendable {
     var progressGate: MCPProgressGate?
     var loggingGate: MCPLoggingGate?
     do {
+      try Task.checkCancellation()
       let authority =
         if let prepared {
           prepared
         } else {
           try await prepare(request, authorization: authorization)
         }
+      try Task.checkCancellation()
       let descriptor = authority.descriptor
       let metadata = authority.metadata
       let reporter: MCPProgressReporter?
@@ -890,6 +905,7 @@ public struct MCPServer: Sendable {
         }
         let resolvedTool = authority.compiledTool
         var rawResult = try await handler.invoke(request.params, context)
+        try Task.checkCancellation()
         do {
           try await validateToolResult(
             rawResult,

@@ -2,8 +2,6 @@
 
 These items are intentionally not hidden behind fallback behavior.
 
-The historical Xcode adapter has been removed. Recorded wire traces describe prior versions only.
-
 ## Official conformance runner and Tasks diagnostics
 
 The official `modelcontextprotocol/conformance` runner is available, with requirements frozen for
