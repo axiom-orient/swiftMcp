@@ -33,3 +33,13 @@ DerivedData/
 
 # Local agent/tooling session state; never project content.
 /.omo/
+/AGENTS.md
+/.mot-artifacts/
+/.release-local/
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
+*.keychain-db
+*.pem
+*.xcarchive/
