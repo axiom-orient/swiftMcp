@@ -38,17 +38,11 @@
       if #available(iOS 26, macOS 26, *) {
         background = I.supportedModes == .background
       } else {
-        background = opensInBackground(type)
+        background = !I.openAppWhenRun
       }
       guard I.authenticationPolicy == .alwaysAllowed, background else {
         throw MCPDeclarationError.unsupportedIntent
       }
-    }
-
-    @available(iOS, introduced: 16, obsoleted: 26)
-    @available(macOS, introduced: 13, obsoleted: 26)
-    private static func opensInBackground<I: AppIntent>(_ type: I.Type) -> Bool {
-      !I.openAppWhenRun
     }
 
     private static func checkEntity<T: AppEntity>(_ type: T.Type) throws {
